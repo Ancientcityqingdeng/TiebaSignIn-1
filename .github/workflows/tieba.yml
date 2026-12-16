@@ -1,34 +1,122 @@
 name: Daily Tieba Sign-In
 
 on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/tieba.yml'
+      - 'run.py'
+      - 'tieba_client.py'
+      - 'wechat_notify.py'
+      - 'test_signin.py'
   workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略今日完成记录，重新检查所有关注的吧'
+        type: boolean
+        default: false
   schedule:
-    - cron: '30 22 * * *'  # UTC 22:30 = 北京时间次日 06:30
+    # UTC，对应北京时间 00:17、06:37、12:47、18:23、21:43。
+    - cron: '17 16 * * *'
+    - cron: '37 22 * * *'
+    - cron: '47 4 * * *'
+    - cron: '23 10 * * *'
+    - cron: '43 13 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tieba-daily-signin
+  cancel-in-progress: false
 
 jobs:
   signin:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Shanghai
     steps:
+      - name: Get actual Beijing date
+        id: today
+        run: echo "day=$(date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Check today's completion record
+        id: done
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: .tieba-complete
+          key: tieba-complete-v1-${{ steps.today.outputs.day }}
+          lookup-only: true
+
+      - name: Decide whether to sign in
+        id: plan
+        env:
+          DAY: ${{ steps.today.outputs.day }}
+          HIT: ${{ steps.done.outputs.cache-hit }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [[ "$HIT" == true && "$FORCE" != true && "$DAY" == "$(date +%F)" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "北京时间 $DAY 已全部签到，本次跳过。" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout code
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Set up Python
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install requests
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
+        run: python -m pip install requests
+
+      - name: Test sign-in logic without secrets
+        if: github.event_name == 'push'
+        run: python -m unittest -q test_signin
 
       - name: Run sign-in
+        id: sign
+        if: steps.plan.outputs.skip == 'false'
         env:
           BDUSS: ${{ secrets.BDUSS }}
           WECHAT_WEBHOOK_KEY: ${{ secrets.WECHAT_WEBHOOK_KEY }}
-        run: python run.py
+        shell: bash
+        run: |
+          day=$(date +%F)
+          python run.py
+          if [[ "$day" != "$(date +%F)" ]]; then
+            echo "::error::签到跨过北京时间零点，不保存完成记录。"
+            exit 1
+          fi
+          echo "$day" > .tieba-complete
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+
+      - name: Record full completion only
+        if: success() && steps.sign.outputs.day != '' && (steps.done.outputs.cache-hit != 'true' || steps.sign.outputs.day != steps.today.outputs.day)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: .tieba-complete
+          key: tieba-complete-v1-${{ steps.sign.outputs.day }}
+
+      - name: Report incomplete check-in
+        if: failure()
+        run: |
+          echo "::error::本轮未能确认全部签到。后续定时任务会重查，也可在 Run workflow 勾选 force 手动重试。"
+          echo "未确认全部签到。请检查失败步骤及 BDUSS 是否有效。" >> "$GITHUB_STEP_SUMMARY"
 
   workflow-keepalive:
-    if: github.event_name == 'schedule'
+    if: github.event.schedule == '37 22 * * *'
     runs-on: ubuntu-latest
     permissions:
       actions: write
