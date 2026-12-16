@@ -1,4 +1,5 @@
 """离线回归测试，全部请求及通知都用模拟对象。"""
+import logging
 import os
 import unittest
 from datetime import datetime
@@ -11,6 +12,13 @@ from tieba_client import TiebaClient
 
 def forum(n):
     return {"id": str(n), "name": f"example-{n}"}
+
+
+def setUpModule():
+    # 模拟失败和签到统计只供断言，避免混进真实签到日志。
+    quiet = patch.object(logging.getLogger(), "handlers", [logging.NullHandler()])
+    quiet.start()
+    unittest.addModuleCleanup(quiet.stop)
 
 
 class DailySignInTests(unittest.TestCase):
@@ -85,7 +93,7 @@ class DailySignInTests(unittest.TestCase):
 
     def test_cross_midnight(self):
         self.outcomes("success")
-        with patch("run.datetime") as clock:
+        with patch("run.datetime", wraps=datetime) as clock:
             clock.now.side_effect = [datetime(2026, 5, 1, 23, 59), datetime(2026, 5, 2)]
             self.assertEqual(run.main(), 1)
             self.assertIn("零点", self.send.call_args.args[0])
