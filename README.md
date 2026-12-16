@@ -41,7 +41,7 @@ BDUSS | xxxxxxxxxxx
 
 ![](./assets/添加BDUSS.gif)
 
-## 4.将WECHAT_WEBHOOK_KEY添加到仓库的Secrets中
+## 4.可选：将 WECHAT_WEBHOOK_KEY 添加到仓库的 Secrets 中
 
 Name | Value
 -|-
@@ -55,22 +55,19 @@ WECHAT_WEBHOOK_KEY | 企业微信群机器人 Webhook 地址里 key= 后面那�
 
 ![](./assets/开启actions.gif)
 
-## 6.第一次运行actions
+## 6.启动与检查
 
-+ 自己提交一次`push`。
+在 Actions → Daily Tieba Sign-In → Run workflow 选择默认分支并运行。修改 master 上的签到脚本、单元测试或该工作流时也会自动运行测试并检查签到。测试使用模拟数据，不使用仓库密钥。
 
-将`run.txt`中的`flag`由`0`改为`1`
+### 自动签到规则
 
-```patch
-- flag: 0
-+ flag: 1
-```
+- 每天按北京时间 00:17、06:37、12:47、18:23、21:43 计划检查。GitHub 可能延迟触发，按任务实际运行当天签到。不同批次串行执行。
+- 获取完整关注列表后，首轮失败项会在 15 秒和 60 秒的等待后分别重试。屏蔽项单独统计。登录失败、关注列表异常、仍有未完成的吧或执行跨过零点时，任务标为失败，不写入新的完成记录。
+- 全部成功或已签后，Actions 缓存中只记录北京时间日期。当日后续任务直接跳过，缓存失效时会重新检查。当天新关注了吧或更换了账号，可手动勾选 `force` 重新检查。
+- 在 Actions 运行摘要中查看结果和失败提示。配置 `WECHAT_WEBHOOK_KEY` 后会推送实际签到结果，跳过时不推送。当天若所有调度均未启动，工作流无法自行发出提醒。
+- `workflow-keepalive` 每天随其中一轮计划运行。无需提交 `run.txt`。
 
-![](./assets/运行结果.gif)
-
-## 成功了
-
-每天早上6:30将会自动进行签到。如果配置了 WECHAT_WEBHOOK_KEY，签到结果会推送到对应的企业微信群。tieba.yml 中的 workflow-keepalive job 会自动保持该定时工作流处于启用状态。
+本地测试（Python 3.11，安装 `requests` 后）可运行 `python -m unittest -v test_signin`。
 
 ## 2026-9-11
 

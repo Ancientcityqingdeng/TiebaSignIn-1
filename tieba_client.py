@@ -31,6 +31,10 @@ BASE_SIGN_DATA = {
 }
 
 
+class SignInError(RuntimeError):
+    """可安全写入公开日志的签到错误。"""
+
+
 # ---------- client ----------
 class TiebaClient:
     """
@@ -79,28 +83,34 @@ class TiebaClient:
                 resp.raise_for_status()
                 if not resp.text.strip():
                     raise ValueError("空响应")
-                return resp.json()
-            except Exception as e:
+                result = resp.json()
+                if not isinstance(result, dict):
+                    raise ValueError("响应格式异常")
+                return result
+            except (requests.RequestException, ValueError) as e:
                 if i == retry - 1:
-                    logger.error(f"请求失败(已重试 {retry} 次): {e}")
+                    logger.error("请求尝试 %d 次失败：%s", retry, type(e).__name__)
                     return None
                 wait = 1.5 * (2**i) + random.uniform(0, 1)
-                logger.warning(f"请求异常，{wait:.1f}s 后重试 ({i+1}/{retry}): {e}")
+                logger.warning("请求异常，%.1fs 后重试 (%d/%d)：%s", wait, i+1, retry, type(e).__name__)
                 time.sleep(wait)
         return None
 
     # -- 获取 tbs --
     def get_tbs(self) -> Optional[str]:
-        """获取 tbs，BDUSS 有效性由后续签到请求自然验证。"""
+        """获取 tbs。明确未登录时停止，不对所有贴吧逐一尝试。"""
         result = self._request(TBS_URL)
         if result is None:
             logger.error("获取 tbs 失败")
+            return None
+        if str(result.get("is_login", "1")) in {"0", "False"}:
+            logger.error("登录状态失效，请更新仓库中的 BDUSS")
             return None
         return result.get("tbs", "")
 
     # -- 获取关注的贴吧列表 --
     def get_favorites(self) -> list[dict]:
-        forums: list[dict] = []
+        forums: dict[str, dict] = {}
         page_no = 1
 
         while True:
@@ -121,26 +131,37 @@ class TiebaClient:
             data["sign"] = self.signature(data)
 
             result = self._request(LIKE_URL, "post", data)
-            if result is None:
-                logger.warning("获取贴吧列表失败，停止翻页")
-                break
+            if (result is None or str(result.get("error_code", "0")) != "0"
+                    or not isinstance(result.get("forum_list"), dict)):
+                raise SignInError(f"关注列表第 {page_no} 页获取失败")
 
-            if "forum_list" in result:
-                for forum_type in ("non-gconforum", "gconforum"):
-                    items = result["forum_list"].get(forum_type, [])
-                    if isinstance(items, list):
-                        forums.extend(items)
-                    elif isinstance(items, dict):
-                        forums.append(items)
+            previous = len(forums)
+            for forum_type in ("non-gconforum", "gconforum"):
+                items = result["forum_list"].get(forum_type, [])
+                if items is None or items == {}:
+                    continue
+                if isinstance(items, dict):
+                    items = [items]
+                if not isinstance(items, list):
+                    raise SignInError("关注列表格式异常")
+                for forum in items:
+                    if not isinstance(forum, dict) or not forum.get("id") or not forum.get("name"):
+                        raise SignInError("关注列表存在不完整记录")
+                    forums[str(forum["id"])] = forum
 
-            if result.get("has_more") != "1":
+            more = str(result.get("has_more", "0"))
+            if page_no > 1 and len(forums) == previous:
+                raise SignInError("分页未返回新的贴吧，无法确认列表完整")
+            if more in {"0", "False"}:
                 break
+            if more not in {"1", "True"} or len(forums) == previous:
+                raise SignInError("关注列表分页异常")
 
             page_no += 1
             time.sleep(random.uniform(1, 2))
 
         logger.info(f"共获取到 {len(forums)} 个关注的贴吧")
-        return forums
+        return list(forums.values())
 
     # -- 单个贴吧签到 --
     def sign_forum(self, fid: str, name: str, tbs: str) -> dict:
@@ -167,7 +188,7 @@ class TiebaClient:
         if result is None:
             return {"status": "error", "rank": None, "message": "网络请求失败"}
 
-        error_code = result.get("error_code", "")
+        error_code = str(result.get("error_code", ""))
         error_msg = result.get("error_msg", "")
 
         if error_code == "0":

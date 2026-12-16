@@ -53,11 +53,12 @@ def send_markdown(content: str, key: str | None = None) -> bool:
         resp = requests.post(url, json=payload, timeout=10)
         resp.raise_for_status()
         data = resp.json()
-        if data.get("errcode", 0) != 0:
-            logger.error(f"企业微信推送失败: errcode={data.get('errcode')} errmsg={data.get('errmsg')}")
+        if data.get("errcode") != 0:
+            logger.error("企业微信推送失败，错误码 %s", data.get("errcode"))
             return False
         logger.info("企业微信推送成功")
         return True
     except Exception as e:
-        logger.error(f"企业微信推送异常: {e}")
+        # 异常文本可能包含带机器人密钥的 URL。
+        logger.error("企业微信推送异常：%s", type(e).__name__)
         return False

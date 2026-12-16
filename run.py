@@ -11,7 +11,7 @@ import random
 import time
 from datetime import datetime, timezone, timedelta
 
-from tieba_client import TiebaClient
+from tieba_client import SignInError, TiebaClient
 import wechat_notify
 
 BJ_TZ = timezone(timedelta(hours=8))
@@ -61,16 +61,17 @@ def sign_round(
         status = result["status"]
         stats[status] += 1
 
-        tag = f"【{fname}】({prefix}{idx + 1}/{total})"
+        # 仓库日志公开，只记录序号，不展示关注偏好和接口原文。
+        tag = f"({prefix}{idx + 1}/{total})"
         if status == "success":
             rank = f"，第 {result['rank']} 个签到" if result.get("rank") else ""
             logger.info(f"{tag} 签到成功{rank}")
         elif status == "exist":
-            logger.info(f"{tag} {result['message']}")
+            logger.info(f"{tag} 今日已签到")
         elif status == "shield":
-            logger.warning(f"{tag} {result['message']}")
+            logger.warning(f"{tag} 贴吧已被屏蔽")
         else:
-            logger.error(f"{tag} 签到失败: {result['message']}")
+            logger.error(f"{tag} 签到失败")
             failed.append(forum)
     return failed
 
@@ -86,58 +87,49 @@ def build_wechat_content(total: int, stats: dict) -> str:
         f"- 被屏蔽的：{stats['shield']}",
         f"- 签到失败：{stats['error']}",
     ]
-    if stats["error"] > 0:
-        lines.append("> 存在签到失败的贴吧，请查看 Actions 运行日志")
+    if stats["error"] or stats["shield"]:
+        lines.append("> 本轮未全部完成，请查看 Actions 运行日志")
     return "\n".join(lines)
 
 
-def main() -> None:
-    bduss = parse_args()
-    client = TiebaClient(bduss)
-
-    # 1. 获取 tbs
-    logger.info("正在获取 tbs...")
-    tbs = client.get_tbs()
-    if not tbs:
-        logger.error("获取 tbs 失败，退出")
-        raise SystemExit(1)
-
-    # 2. 获取关注的贴吧列表
-    logger.info("正在获取关注的贴吧列表...")
-    forums = client.get_favorites()
-    if not forums:
-        logger.warning("未获取到关注的贴吧，签到结束")
-        wechat_notify.send_markdown("# 贴吧签到结果\n> 未获取到关注的贴吧，签到结束")
-        return
-
-    total = len(forums)
+def sign_all(client: TiebaClient, forums: list[dict], tbs: str) -> dict:
+    """逐轮只重试失败项。被屏蔽的吧保留在汇总里，不在本轮反复请求。"""
     stats = {"success": 0, "exist": 0, "shield": 0, "error": 0}
-
-    # 3. 逐个签到 (带节流与失败重试机制)
-    # 3.1 第一轮
-    logger.info(f"开始第 1 轮签到，共 {total} 个贴吧")
+    logger.info("开始第 1 轮签到，共 %d 个贴吧", len(forums))
     failed = sign_round(
         client, forums, tbs, stats,
         delay_range=(1.0, 2.5), extra_rest=(5, 10),
     )
-
-    # 3.2 第二轮重试
-    if failed:
-        logger.info(f"\n===== 第 1 轮结束，{len(failed)} 个失败，15 秒后重试 =====")
-        time.sleep(15)
-        if new_tbs := client.get_tbs():
-            tbs = new_tbs
-            logger.info("已刷新 tbs")
-        # 重试成功时，把 error 挪到对应状态
-        for f in failed:
-            stats["error"] -= 1  # 先扣回，sign_round 会重新统计
+    for attempt, delay in enumerate((15, 60), start=1):
+        if not failed:
+            break
+        logger.info("%d 个失败，%d 秒后第 %d 次重试", len(failed), delay, attempt)
+        time.sleep(delay)
+        tbs = client.get_tbs()
+        if not tbs:
+            logger.error("刷新 tbs 失败，保留未完成状态")
+            break
+        stats["error"] = 0
         failed = sign_round(
             client, failed, tbs, stats,
             delay_range=(1.5, 3.0), extra_rest=(5, 8),
-            prefix="重试 ",
+            prefix=f"重试 {attempt} ",
         )
+    return stats
 
-    # 4. 汇总
+
+def run(client: TiebaClient) -> bool:
+    started = datetime.now(BJ_TZ).date()
+    tbs = client.get_tbs()
+    if not tbs:
+        raise SignInError("获取 tbs 失败，退出")
+
+    forums = client.get_favorites()
+    if not forums:
+        raise SignInError("未获取到关注的贴吧，签到结束")
+
+    total = len(forums)
+    stats = sign_all(client, forums, tbs)
     summary = [
         "\n========== 签到汇总 ==========",
         f"贴吧总数: {total}",
@@ -146,25 +138,30 @@ def main() -> None:
         f"被屏蔽的: {stats['shield']}",
         f"签到失败: {stats['error']}",
     ]
-    if failed:
-        summary.append(f"重试失败贴吧: {', '.join(f.get('name', '') for f in failed)}")
-    summary.append("================================")
     logger.info("\n".join(summary))
 
-    wechat_notify.send_markdown(build_wechat_content(total, stats))
+    if datetime.now(BJ_TZ).date() != started:
+        raise SignInError("签到跨过北京时间零点，不能确认单日全部完成")
+
+    complete = stats["success"] + stats["exist"] == total
+    content = build_wechat_content(total, stats)
+    if path := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(path, "a", encoding="utf-8") as report:
+            print(content, file=report)
+    wechat_notify.send_markdown(content)
+    return complete
+
+
+def main() -> int:
+    try:
+        return 0 if run(TiebaClient(parse_args())) else 1
+    except Exception as exc:
+        # 仅呈现已知故障，避免把带凭证的请求异常写入公开日志。
+        reason = str(exc) if isinstance(exc, SignInError) else type(exc).__name__
+        logger.error("签到中断：%s", reason)
+        wechat_notify.send_markdown(f"# 贴吧签到未完成\n> {reason}，请查看 Actions 日志")
+        return 1
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except SystemExit:
-        wechat_notify.send_markdown(
-            f"# 贴吧签到结果\n> {datetime.now(BJ_TZ)} 签到异常中断，请查看 Actions 运行日志"
-        )
-        raise
-    except Exception as e:
-        logger.exception("签到过程发生未预期异常")
-        wechat_notify.send_markdown(
-            f"# 贴吧签到结果\n> {datetime.now(BJ_TZ)} 签到异常：{e}"
-        )
-        raise
+    raise SystemExit(main())
