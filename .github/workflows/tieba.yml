@@ -9,6 +9,8 @@ on:
       - 'tieba_client.py'
       - 'wechat_notify.py'
       - 'test_signin.py'
+      - 'growth.py'
+      - 'test_growth.py'
   workflow_dispatch:
     inputs:
       force:
@@ -59,7 +61,7 @@ jobs:
         run: |
           if [[ "$HIT" == true && "$FORCE" != true && "$DAY" == "$(date +%F)" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
-            echo "北京时间 $DAY 已全部签到，本次跳过。" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "北京时间 $DAY 关注的吧已全部签到，本次跳过逐吧签到。" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -114,6 +116,88 @@ jobs:
         run: |
           echo "::error::本轮未能确认全部签到。后续定时任务会重查，也可在 Run workflow 勾选 force 手动重试。"
           echo "未确认全部签到。请检查失败步骤及 BDUSS 是否有效。" >> "$GITHUB_STEP_SUMMARY"
+
+  growth:
+    name: 贴吧成长值签到
+    needs: signin
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TZ: Asia/Shanghai
+    steps:
+      - name: Get Beijing date for growth
+        id: today
+        run: echo "day=$(date +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Check growth completion
+        id: done
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: .tieba-growth
+          key: tieba-growth-v1-${{ steps.today.outputs.day }}
+          lookup-only: true
+
+      - name: Decide whether to run growth
+        id: plan
+        env:
+          DAY: ${{ steps.today.outputs.day }}
+          HIT: ${{ steps.done.outputs.cache-hit }}
+        run: |
+          if [[ "$HIT" == true && "$DAY" == "$(date +%F)" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "北京时间 $DAY 贴吧成长值签到已有成功记录，本次跳过。" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v6
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        if: steps.plan.outputs.skip == 'false' || github.event_name == 'push'
+        run: python -m pip install requests
+
+      - name: Test growth without secrets
+        if: github.event_name == 'push'
+        run: python -m unittest -q test_growth
+
+      - name: Sign in for account growth
+        id: sign
+        if: steps.plan.outputs.skip == 'false'
+        env:
+          BDUSS: ${{ secrets.BDUSS }}
+        shell: bash
+        run: |
+          set -eo pipefail
+          day=$(date +%F)
+          python growth.py | tee -a "$GITHUB_STEP_SUMMARY"
+          if [[ "$day" != "$(date +%F)" ]]; then
+            echo "::error::成长值签到跨过北京时间零点，未记录完成。"
+            exit 1
+          fi
+          echo "$day" > .tieba-growth
+          echo "day=$day" >> "$GITHUB_OUTPUT"
+
+      - name: Save growth completion
+        if: steps.sign.outcome == 'success' && steps.sign.outputs.day != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        continue-on-error: true
+        with:
+          path: .tieba-growth
+          key: tieba-growth-v1-${{ steps.sign.outputs.day }}
+
+      - name: Report growth failure
+        if: failure() && steps.sign.outcome != 'success' && steps.plan.outputs.skip != 'true'
+        run: echo "成长值签到未确认，后续定时任务会独立重试。" >> "$GITHUB_STEP_SUMMARY"
 
   workflow-keepalive:
     if: github.event.schedule == '37 22 * * *'
