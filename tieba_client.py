@@ -53,10 +53,7 @@ class TiebaClient:
         if self._session is None:
             self._session = requests.Session()
             self._session.headers.update(HEADERS)
-            # 将 BDUSS 注入 Cookie，否则服务端收不到认证信息
-            requests.utils.add_dict_to_cookiejar(
-                self._session.cookies, {"BDUSS": self.bduss}
-            )
+            self._session.cookies.set("BDUSS", self.bduss, domain="tieba.baidu.com", secure=True)
         return self._session
 
     # -- 签名算法 --
@@ -76,10 +73,13 @@ class TiebaClient:
         for i in range(retry):
             try:
                 if method.lower() == "get":
-                    resp = self.session.get(url, timeout=10)
+                    resp = self.session.get(url, timeout=10, allow_redirects=False)
                 else:
-                    resp = self.session.post(url, data=data, timeout=10)
+                    resp = self.session.post(url, data=data, timeout=10, allow_redirects=False)
 
+                if 300 <= resp.status_code < 400:
+                    logger.error("拒绝跟随重定向，HTTP %d", resp.status_code)
+                    return None
                 resp.raise_for_status()
                 if not resp.text.strip():
                     raise ValueError("空响应")
@@ -98,15 +98,16 @@ class TiebaClient:
 
     # -- 获取 tbs --
     def get_tbs(self) -> Optional[str]:
-        """获取 tbs。明确未登录时停止，不对所有贴吧逐一尝试。"""
-        result = self._request(TBS_URL)
+        """GET 可能重定向至 HTTP。直接在 HTTPS 原地址 POST 获取登录校验信息。"""
+        result = self._request(TBS_URL, "post")
         if result is None:
             logger.error("获取 tbs 失败")
             return None
-        if str(result.get("is_login", "1")) in {"0", "False"}:
-            logger.error("登录状态失效，请更新仓库中的 BDUSS")
+        if str(result.get("is_login")) not in {"1", "True"}:
+            logger.error("未确认贴吧登录状态，请检查仓库中的 BDUSS")
             return None
-        return result.get("tbs", "")
+        tbs = result.get("tbs")
+        return tbs if isinstance(tbs, str) and tbs.strip() else None
 
     # -- 获取关注的贴吧列表 --
     def get_favorites(self) -> list[dict]:
